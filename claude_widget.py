@@ -14,6 +14,7 @@ import os
 import re
 import sys
 import json
+import atexit
 import time
 import ctypes
 import threading
@@ -27,6 +28,7 @@ FROZEN = getattr(sys, "frozen", False)  # 打包成 exe 時為 True
 APP_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 LOG_PATH = os.path.join(APP_DIR, "error.log")
+USAGE_PATH = os.path.join(APP_DIR, "usage.json")  # 給 Claude 讀取的用量快照
 
 
 def message_box(text, title="ClaudeWidget", icon=0x10):
@@ -222,6 +224,45 @@ def fetch_claude_usage(cfg):
     raise UsageError("Claude Code 尚未登入（點這裡看說明）", "login")
 
 
+def _now_iso():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+_usage_lock = threading.Lock()
+_usage_closed = False  # 程式結束中：不再寫入 usage.json
+
+
+def write_usage_file(snapshot):
+    """把最新用量寫進 usage.json（先寫暫存檔再取代，避免讀到寫一半的檔案）"""
+    with _usage_lock:
+        if _usage_closed:
+            return
+        _write_usage_locked(snapshot)
+
+
+def remove_usage_file():
+    """程式結束前刪除 usage.json，保持免安裝、不留檔的特性"""
+    global _usage_closed
+    with _usage_lock:
+        _usage_closed = True
+        for path in (USAGE_PATH, USAGE_PATH + ".tmp"):
+            try:
+                if os.path.exists(path):
+                    os.remove(path)
+            except Exception:
+                log_error("remove_usage_file")
+
+
+def _write_usage_locked(snapshot):
+    try:
+        tmp = USAGE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(snapshot, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, USAGE_PATH)
+    except Exception:
+        log_error("write_usage_file")
+
+
 def _fmt_reset(s, with_date):
     if not s:
         return ""
@@ -415,6 +456,14 @@ class Widget:
         save_config(self.cfg)
         self.values = {k: None for k, _, _ in METRICS}
         self.resets = {"five_hour": "", "seven_day": ""}
+        self.usage_snapshot = {
+            "five_hour": {"pct": None, "resets_at": None},
+            "seven_day": {"pct": None, "resets_at": None},
+            "updated_at": None,   # 上次成功查到用量的時間
+            "checked_at": None,   # 上次嘗試查詢的時間
+            "error": "",
+            "interval_sec": None,
+        }
         self.claude_err = ""
         self.claude_kind = ""
         self.help_shown = False
@@ -1155,9 +1204,14 @@ class Widget:
                     u = p.get("utilization")
                     self.values[key] = float(u) if u is not None else None
                     self.resets[key] = _fmt_reset(p.get("resets_at"), key == "seven_day")
+                    self.usage_snapshot[key] = {
+                        "pct": float(u) if u is not None else None,
+                        "resets_at": p.get("resets_at"),
+                    }
                 self.claude_err = ""
                 self.claude_kind = ""
                 self.claude_time = datetime.now().strftime("%H:%M")
+                self.usage_snapshot["updated_at"] = _now_iso()
             except UsageError as e:
                 self.claude_err = str(e)
                 self.claude_kind = e.kind
@@ -1165,6 +1219,11 @@ class Widget:
                 self.claude_err = f"讀取失敗：{type(e).__name__}"
                 self.claude_kind = ""
                 log_error("claude_loop")
+            # 不論成功或失敗都寫檔：失敗時保留上次的數字，並在 error 註明
+            self.usage_snapshot["checked_at"] = _now_iso()
+            self.usage_snapshot["interval_sec"] = self.cfg["claude_interval_sec"]
+            self.usage_snapshot["error"] = self.claude_err
+            write_usage_file(self.usage_snapshot)
             self.refreshing = False
             self.claude_now.wait(self.cfg["claude_interval_sec"])
             self.claude_now.clear()
@@ -1181,6 +1240,7 @@ class Widget:
         # 只讓主迴圈結束；真正關閉視窗與程式在 run() 最後處理，
         # 避免選單還開著時就銷毀視窗，造成白框殘留
         self.stop.set()
+        remove_usage_file()
         self.claude_now.set()
         self.quitting = True
         try:
@@ -1195,7 +1255,9 @@ class Widget:
         self.root.after(300, self._tick)
         self.root.after(100, self._drain_calls)
         self.tray.start()
+        atexit.register(remove_usage_file)  # 其他結束方式（例如關機）也盡量刪除
         self.root.mainloop()
+        remove_usage_file()
         self.tray.stop()
         try:
             self._close_menu()
