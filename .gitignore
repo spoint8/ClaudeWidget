@@ -2,6 +2,9 @@
 config.json
 error.log
 .credentials.json
+usage.json
+usage.json.tmp
+*.backup.py
 
 # 打包產物
 build/

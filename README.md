@@ -16,6 +16,7 @@ CPU 7%  GPU 0%  RAM 48%  5h 32%  週 45%  ⟳
 - **設定視窗**：顯示項目、文字大小、透明度、更新頻率、警示門檻、開機自動啟動，修改後立即生效
 - **Claude Code 檢測**：沒安裝或沒登入時，會顯示安裝／登入步驟
 - **免安裝 exe**：可打包成單一執行檔，不需要 Python
+- **用量快照給 Claude 讀取**：每次查詢後寫出 `usage.json`，程式結束時自動刪除（見下方「搭配 Claude skill 使用」）
 
 ## 系統需求
 
@@ -76,8 +77,33 @@ pythonw claude_widget.py
 | `install.bat` | 用 Python 直接安裝執行 |
 | `requirements.txt` | 需要的 Python 套件 |
 | `使用說明.txt` | 完整中文使用說明 |
+| `skills/` | 搭配使用的 Claude skill |
 
-執行後會在同資料夾產生 `config.json`（設定）與 `error.log`（錯誤紀錄），這兩個檔案不會上傳到 GitHub。
+執行後會在同資料夾產生 `config.json`（設定）、`error.log`（錯誤紀錄）與 `usage.json`（用量快照，程式結束時自動刪除），這些檔案不會上傳到 GitHub。
+
+## 搭配 Claude skill 使用
+
+每次查詢 Claude 用量後，小工具會在同資料夾寫出 `usage.json`：
+
+```json
+{
+  "five_hour": {"pct": 32.0, "resets_at": "2026-12-03T05:00:00+00:00"},
+  "seven_day": {"pct": 45.0, "resets_at": "2026-12-08T01:00:00+00:00"},
+  "updated_at": "2026-12-03T11:05:00+08:00",
+  "checked_at": "2026-12-03T11:05:00+08:00",
+  "error": "",
+  "interval_sec": 300
+}
+```
+
+`skills/` 裡有兩個讀取這個檔案的 Claude skill：
+
+| Skill | 用途 |
+|---|---|
+| [`usage-limit-pause`](skills/usage-limit-pause/SKILL.md) | 執行長任務時每步檢查用量，5 小時或每週用量達 95% 就存進度、暫停，重置後自動接續 |
+| [`tray-running-check`](skills/tray-running-check/SKILL.md) | 每個新對話開始時檢查 ClaudeWidget 是否在執行，沒有就提醒開啟 |
+
+Skill 裡的資料夾路徑是作者電腦上的位置（`D:\Users\admin\Downloads\Claude tray`），使用前請改成你放 ClaudeWidget 的資料夾。
 
 ## 注意事項
 
