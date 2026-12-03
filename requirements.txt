@@ -1,0 +1,5 @@
+psutil
+pywin32
+nvidia-ml-py
+pystray
+pillow

@@ -1,0 +1,16 @@
+# 個人設定與紀錄（可能含有登入資訊，不要上傳）
+config.json
+error.log
+.credentials.json
+
+# 打包產物
+build/
+dist/
+*.spec
+ClaudeWidget.exe
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
