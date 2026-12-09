@@ -150,9 +150,10 @@ class GpuReader:
 
 # ---------------------------------------------------------------- Claude 用量
 class UsageError(Exception):
-    def __init__(self, msg, kind=""):
+    def __init__(self, msg, kind="", retry_after=0):
         super().__init__(msg)
-        self.kind = kind  # "install"：沒裝 Claude Code；"login"：沒登入或登入過期
+        self.kind = kind  # "install"：沒裝 Claude Code；"login"：沒登入或登入過期；"rate"：查詢太頻繁
+        self.retry_after = retry_after  # 伺服器建議的等待秒數（429 時）
 
 
 INSTALL_CMD = "irm https://claude.ai/install.ps1 | iex"
@@ -187,7 +188,11 @@ def _http_json(url, headers):
         if e.code == 403:
             raise UsageError("伺服器拒絕連線 (403)")
         if e.code == 429:
-            raise UsageError("查詢太頻繁，稍後再試 (429)")
+            try:
+                ra = int(float(e.headers.get("Retry-After") or 0))
+            except Exception:
+                ra = 0
+            raise UsageError("查詢太頻繁 (429)", "rate", ra)
         raise UsageError(f"伺服器回應 {e.code}")
     except urllib.error.URLError as e:
         raise UsageError(f"連線失敗：{e.reason}")
@@ -233,11 +238,12 @@ _usage_closed = False  # 程式結束中：不再寫入 usage.json
 
 
 def write_usage_file(snapshot):
-    """把最新用量寫進 usage.json（先寫暫存檔再取代，避免讀到寫一半的檔案）"""
+    """把最新用量寫進 usage.json（先寫暫存檔再取代，避免讀到寫一半的檔案）。
+    成功回傳空字串，失敗回傳錯誤說明。"""
     with _usage_lock:
         if _usage_closed:
-            return
-        _write_usage_locked(snapshot)
+            return ""
+        return _write_usage_locked(snapshot)
 
 
 def remove_usage_file():
@@ -259,8 +265,10 @@ def _write_usage_locked(snapshot):
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(snapshot, f, ensure_ascii=False, indent=2)
         os.replace(tmp, USAGE_PATH)
-    except Exception:
+        return ""
+    except Exception as e:
         log_error("write_usage_file")
+        return f"{type(e).__name__}: {e}"
 
 
 def _fmt_reset(s, with_date):
@@ -427,15 +435,152 @@ class Switch(tk.Canvas):
         self.command(self.value)
 
 
+def rounded_rect(cv, x1, y1, x2, y2, r, **kw):
+    """在 Canvas 上畫圓角矩形（用平滑多邊形）"""
+    r = max(0, min(r, (x2 - x1) / 2, (y2 - y1) / 2))
+    # 直線段的端點重複一次，平滑後邊才會是直的、只有角是圓的
+    pts = [x1 + r, y1, x1 + r, y1, x2 - r, y1, x2 - r, y1, x2, y1,
+           x2, y1 + r, x2, y1 + r, x2, y2 - r, x2, y2 - r, x2, y2,
+           x2 - r, y2, x2 - r, y2, x1 + r, y2, x1 + r, y2, x1, y2,
+           x1, y2 - r, x1, y2 - r, x1, y1 + r, x1, y1 + r, x1, y1]
+    return cv.create_polygon(pts, smooth=True, splinesteps=24, **kw)
+
+
+def _font_px(font):
+    import tkinter.font as tkfont
+    f = tkfont.Font(font=font)
+    return f.measure, f.metrics("linespace")
+
+
+class RoundButton(tk.Canvas):
+    """圓角按鈕"""
+
+    def __init__(self, parent, text, command, primary=False, bg=UI_BG, font=None,
+                 padx=14, pady=5, radius=7, min_width=0, hover_fill=None):
+        self.font = font or (UI_FONT, 10)
+        measure, line_h = _font_px(self.font)
+        w = max(measure(text) + padx * 2, min_width)
+        h = line_h + pady * 2
+        super().__init__(parent, width=w, height=h, bg=bg, highlightthickness=0, bd=0,
+                         cursor="hand2")
+        self.text, self.command, self.radius = text, command, radius
+        self.fill = UI_ACCENT if primary else "#3a3a3a"
+        self.hover_fill = hover_fill or ("#6aa0ff" if primary else "#4a4a4a")
+        self.fg = "white" if primary else UI_TXT
+        self._hover = False
+        self.bind("<Enter>", lambda e: self._set_hover(True))
+        self.bind("<Leave>", lambda e: self._set_hover(False))
+        self.bind("<ButtonRelease-1>", lambda e: self.command())
+        self.bind("<Configure>", lambda e: self.draw())
+        self.draw()
+
+    def _set_hover(self, on):
+        self._hover = on
+        self.draw()
+
+    def draw(self):
+        self.delete("all")
+        w, h = int(self["width"]), int(self["height"])
+        rounded_rect(self, 0, 0, w - 1, h - 1, self.radius,
+                     fill=self.hover_fill if self._hover else self.fill, outline="")
+        self.create_text(w / 2, h / 2, text=self.text, font=self.font, fill=self.fg)
+
+
 def flat_button(parent, text, command, primary=False, bg=UI_BG):
-    b = tk.Label(parent, text=text, font=(UI_FONT, 10), padx=14, pady=5, cursor="hand2",
-                 bg=UI_ACCENT if primary else "#3a3a3a", fg="white" if primary else UI_TXT)
-    normal = b.cget("bg")
-    hover = "#6aa0ff" if primary else "#4a4a4a"
-    b.bind("<Enter>", lambda e: b.config(bg=hover))
-    b.bind("<Leave>", lambda e: b.config(bg=normal))
-    b.bind("<ButtonRelease-1>", lambda e: command())
-    return b
+    return RoundButton(parent, text, command, primary=primary, bg=bg)
+
+
+class RoundSlider(tk.Canvas):
+    """圓角滑桿：圓角軌道＋圓角拉鈕，支援點擊、拖曳、滾輪"""
+    KNOB_W, KNOB_H, TRACK_H = 20, 16, 8
+
+    def __init__(self, parent, lo, hi, value, command, step=1, length=180, bg=UI_CARD):
+        super().__init__(parent, width=length, height=self.KNOB_H + 4, bg=bg,
+                         highlightthickness=0, bd=0, cursor="hand2")
+        self.lo, self.hi, self.step, self.length = lo, hi, step, length
+        self.command = command
+        self.value = self._snap(value)
+        self._hover = False
+        self.bind("<Button-1>", self._drag)
+        self.bind("<B1-Motion>", self._drag)
+        self.bind("<MouseWheel>", self._wheel)
+        self.bind("<Enter>", lambda e: self._set_hover(True))
+        self.bind("<Leave>", lambda e: self._set_hover(False))
+        self.draw()
+
+    def _snap(self, v):
+        v = round((v - self.lo) / self.step) * self.step + self.lo
+        return max(self.lo, min(self.hi, v))
+
+    def _x_of(self, v):
+        span = (self.length - self.KNOB_W) or 1
+        return self.KNOB_W / 2 + (v - self.lo) / ((self.hi - self.lo) or 1) * span
+
+    def draw(self):
+        self.delete("all")
+        h = self.KNOB_H + 4
+        cy = h / 2
+        th = self.TRACK_H
+        rounded_rect(self, 1, cy - th / 2, self.length - 1, cy + th / 2, th / 2,
+                     fill="#5c5c5c", outline="")
+        x = self._x_of(self.value)
+        kw, kh = self.KNOB_W, self.KNOB_H
+        rounded_rect(self, x - kw / 2, cy - kh / 2, x + kw / 2, cy + kh / 2, 6,
+                     fill="#ffffff" if self._hover else "#d4d4d4", outline="")
+
+    def _set_hover(self, on):
+        self._hover = on
+        self.draw()
+
+    def _set_from_user(self, v):
+        v = self._snap(v)
+        if v != self.value:
+            self.value = v
+            self.draw()
+            self.command(v)
+
+    def _drag(self, e):
+        span = (self.length - self.KNOB_W) or 1
+        frac = (e.x - self.KNOB_W / 2) / span
+        self._set_from_user(self.lo + frac * (self.hi - self.lo))
+
+    def _wheel(self, e):
+        self._set_from_user(self.value + (self.step if e.delta > 0 else -self.step))
+
+    def set(self, v):
+        """程式設定數值（不觸發 command，同 tk.Scale 的變數行為）"""
+        self.value = self._snap(v)
+        self.draw()
+
+    def get(self):
+        return self.value
+
+
+def round_card(parent, fill, outer_bg, radius=10, padx=14, pady=6):
+    """圓角底板：回傳內層 Frame，往裡面放東西即可"""
+    inset = 4  # 讓內層方框完全落在圓角範圍內
+    cv = tk.Canvas(parent, bg=outer_bg, highlightthickness=0, bd=0, width=10, height=10)
+    inner = tk.Frame(cv, bg=fill, padx=max(0, padx - inset), pady=max(0, pady - inset))
+    win = cv.create_window(inset, inset, window=inner, anchor="nw")
+
+    def redraw(_=None):
+        w, h = cv.winfo_width(), cv.winfo_height()
+        cv.delete("bgshape")
+        rounded_rect(cv, 0, 0, w - 1, h - 1, radius, fill=fill, outline="", tags="bgshape")
+        cv.tag_lower("bgshape")
+        cv.itemconfig(win, width=max(1, w - inset * 2))
+
+    def fit(_=None):
+        cv.config(width=inner.winfo_reqwidth() + inset * 2,
+                  height=inner.winfo_reqheight() + inset * 2)
+
+    cv.bind("<Configure>", redraw)
+    inner.bind("<Configure>", fit)
+    inner.card_canvas = cv
+    inner.card_fit = fit  # 視窗量尺寸前可先呼叫，讓底板先撐到內容大小
+    return inner
+
+
 BG = "#1f1f1f"
 FG = "#f5f5f5"
 SUB = "#9ca3af"
@@ -463,6 +608,7 @@ class Widget:
             "checked_at": None,   # 上次嘗試查詢的時間
             "error": "",
             "interval_sec": None,
+            "next_check_at": None,  # 下次查詢時間（被 429 擋下時會延後）
         }
         self.claude_err = ""
         self.claude_kind = ""
@@ -693,12 +839,8 @@ class Widget:
             num.config(text=str(self.size_var.get()))
 
         def small_btn(t, cmd):
-            b = tk.Label(r, text=t, font=(UI_FONT, 10, "bold"), bg="#3a3a3a", fg=UI_TXT,
-                         width=2, cursor="hand2")
-            b.bind("<Enter>", lambda ev: b.config(bg=UI_ACCENT))
-            b.bind("<Leave>", lambda ev: b.config(bg="#3a3a3a"))
-            b.bind("<ButtonRelease-1>", lambda ev: cmd())
-            return b
+            return RoundButton(r, t, cmd, bg=UI_BG, font=(UI_FONT, 10, "bold"),
+                               padx=6, pady=2, radius=6, min_width=26, hover_fill=UI_ACCENT)
         small_btn("＋", lambda: bump(+1)).pack(side="right", padx=(0, 6))
         num.pack(side="right")
         small_btn("－", lambda: bump(-1)).pack(side="right")
@@ -742,10 +884,13 @@ class Widget:
         tk.Label(body, text="所有變更都會立即套用並自動儲存", font=FS, bg=UI_BG,
                  fg=UI_MUTED).pack(anchor="w", pady=(0, 8))
 
+        cards = []
+
         def section(title):
             tk.Label(body, text=title, font=FH, bg=UI_BG, fg=UI_TXT).pack(anchor="w", pady=(10, 4))
-            card = tk.Frame(body, bg=UI_CARD, padx=14, pady=6)
-            card.pack(fill="x")
+            card = round_card(body, UI_CARD, UI_BG, radius=10, padx=14, pady=6)
+            card.card_canvas.pack(fill="x")
+            cards.append(card)
             return card
 
         def row(card, title, desc=None):
@@ -766,20 +911,17 @@ class Widget:
 
         def slider_row(card, title, desc, lo, hi, value, fmt, on_change, step=1):
             r = row(card, title, desc)
-            val_lbl = tk.Label(r, text=fmt(value), font=F, bg=UI_CARD, fg=UI_ACCENT, width=7, anchor="e")
-            var = tk.DoubleVar(value=value)
+            val_lbl = tk.Label(r, text=fmt(value), font=(UI_FONT, 10, "bold"), bg=UI_CARD, fg=UI_ACCENT,
+                               width=7, anchor="e")
 
-            def changed(_=None):
-                v = round(var.get() / step) * step
+            def changed(v):
                 val_lbl.config(text=fmt(v))
                 on_change(v)
-            sc = tk.Scale(r, from_=lo, to=hi, resolution=step, orient="horizontal", length=180,
-                          variable=var, command=changed, showvalue=False, bg=UI_CARD,
-                          troughcolor="#4a4a4a", highlightthickness=0, bd=0, sliderrelief="flat",
-                          activebackground=UI_ACCENT, sliderlength=16, width=10)
+            # 圓角軌道＋灰白色圓角拉鈕
+            sc = RoundSlider(r, lo, hi, value, changed, step=step, length=180, bg=UI_CARD)
             val_lbl.pack(side="right")
             sc.pack(side="right", padx=(10, 4))
-            return var, val_lbl
+            return sc, val_lbl
 
         def set_cfg(key, v):
             self.cfg[key] = v
@@ -884,6 +1026,9 @@ class Widget:
         flat_button(foot, "完成", w.destroy, primary=True).pack(side="right")
 
         w.update_idletasks()
+        for c in cards:  # 圓角底板先撐到內容大小，視窗尺寸才算得準
+            c.card_fit()
+        w.update_idletasks()
         sw_, sh_ = w.winfo_reqwidth(), w.winfo_reqheight()
         l, t, r_, b_ = self._monitor_rect(self.root.winfo_x(), self.root.winfo_y())
         w.geometry(f"+{l + (r_ - l - sw_) // 2}+{t + max(20, (b_ - t - sh_) // 2)}")
@@ -968,7 +1113,7 @@ class Widget:
 
     def _sub_click(self, e):
         # 沒有拖曳、只是點一下錯誤訊息 → 開說明
-        if self.claude_kind and abs(e.x_root - self._dx - self.root.winfo_x()) < 3:
+        if self.claude_kind in ("install", "login") and abs(e.x_root - self._dx - self.root.winfo_x()) < 3:
             self.show_help()
 
     def show_help(self, kind=None):
@@ -1141,9 +1286,11 @@ class Widget:
             if self.refreshing:
                 self.btn.config(text="…")
                 self.sub.config(text="Claude 更新中…", fg=SUB, cursor="")
+            elif getattr(self, "usage_file_err", ""):
+                self.sub.config(text=f"usage.json 寫入失敗：{self.usage_file_err}", fg=ALERT, cursor="")
             elif self.claude_err:
                 self.sub.config(text=f"Claude：{self.claude_err}", fg=ALERT,
-                                cursor="hand2" if self.claude_kind else "")
+                                cursor="hand2" if self.claude_kind in ("install", "login") else "")
                 if self.claude_kind == "install" and not self.help_shown:
                     self.help_shown = True
                     self.show_help("install")
@@ -1190,6 +1337,10 @@ class Widget:
             self.stop.wait(self.cfg["cpu_gpu_interval_sec"])
 
     def claude_loop(self):
+        # 啟動時先寫一次，讓 Claude 知道小工具已在執行
+        self.usage_snapshot["error"] = "啟動中，尚未查詢"
+        self.usage_file_err = write_usage_file(self.usage_snapshot)
+        rate_fails = 0  # 連續 429 次數，用來拉長等待時間
         while not self.stop.is_set():
             if not self.claude_shown():
                 # 兩個 Claude 項目都關閉 → 不查詢
@@ -1212,20 +1363,37 @@ class Widget:
                 self.claude_kind = ""
                 self.claude_time = datetime.now().strftime("%H:%M")
                 self.usage_snapshot["updated_at"] = _now_iso()
+                rate_fails = 0
             except UsageError as e:
                 self.claude_err = str(e)
                 self.claude_kind = e.kind
+                self._last_retry_after = e.retry_after
+                if e.kind == "rate":
+                    rate_fails += 1
             except Exception as e:
                 self.claude_err = f"讀取失敗：{type(e).__name__}"
                 self.claude_kind = ""
                 log_error("claude_loop")
             # 不論成功或失敗都寫檔：失敗時保留上次的數字，並在 error 註明
+            # 決定下次查詢時間：被 429 擋下時逐次加倍等待（最長 60 分鐘），
+            # 伺服器有給 Retry-After 時取較長者
+            wait = self.cfg["claude_interval_sec"]
+            if self.claude_kind == "rate" and rate_fails:
+                wait = min(wait * (2 ** (rate_fails - 1)), 3600)
+                wait = max(wait, getattr(self, "_last_retry_after", 0))
+            if self.claude_kind == "rate":
+                nxt = datetime.fromtimestamp(time.time() + wait)
+                self.claude_err = f"查詢太頻繁 (429)，{nxt.strftime('%H:%M')} 再試"
+                if self.claude_time:
+                    self.claude_err += f"｜數字為 {self.claude_time} 的資料"
             self.usage_snapshot["checked_at"] = _now_iso()
+            self.usage_snapshot["next_check_at"] = datetime.fromtimestamp(
+                time.time() + wait).astimezone().isoformat(timespec="seconds")
             self.usage_snapshot["interval_sec"] = self.cfg["claude_interval_sec"]
             self.usage_snapshot["error"] = self.claude_err
-            write_usage_file(self.usage_snapshot)
+            self.usage_file_err = write_usage_file(self.usage_snapshot)
             self.refreshing = False
-            self.claude_now.wait(self.cfg["claude_interval_sec"])
+            self.claude_now.wait(wait)
             self.claude_now.clear()
 
     def _quit_from_menu(self):

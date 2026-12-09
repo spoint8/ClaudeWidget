@@ -23,13 +23,15 @@ description: 執行長任務或多步驟運算時使用：每步讀取 Claude tr
     "updated_at": "2026-12-03T11:05:00+08:00",
     "checked_at": "2026-12-03T11:05:00+08:00",
     "error": "",
-    "interval_sec": 300
+    "interval_sec": 300,
+    "next_check_at": "2026-12-03T11:10:00+08:00"
   }
   ```
   - `pct`：已用掉的百分比（0–100）
   - `resets_at`：該項用量的重置時間（ISO 8601）
   - `updated_at`：上次**成功**查到用量的時間；`checked_at`：上次嘗試查詢的時間
   - `error`：非空字串代表最近一次查詢失敗，數字是上次成功時的值
+  - `next_check_at`：下次查詢時間。被伺服器擋下（429）時會自動延後，最長 60 分鐘，這段期間 `error` 會寫「查詢太頻繁 (429)…」
 
 ## 讀取方式
 1. 若 `D:\Users\admin\Downloads\Claude tray` 不在已連接資料夾中（`get_device_info` 的 `connectedFolders`），用 `device_request_folder_access` 請求一次。
